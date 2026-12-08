@@ -165,8 +165,51 @@ function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';cl
 const req=r=>new Promise((a,b)=>{r.onsuccess=()=>a(r.result);r.onerror=()=>b(r.error)});
 async function load(){try{const o=indexedDB.open('haru',1);o.onupgradeneeded=()=>o.result.createObjectStore('s');db=await req(o);const v=await req(db.transaction('s').objectStore('s').get('state'));if(v)S=v}catch(e){db=null;toast('이 화면에서는 저장이 안 돼요')}
 if(!S.templates.length)S.templates=[{id:'t1',name:'하루 일기',kind:'diary',values:{text:'오늘의 기분:\n좋았던 일:\n아쉬운 일:\n내일의 나에게:'}},{id:'t2',name:'연습 일지',kind:'diary',values:{title:'연습 일지',text:'곡:\n연습 시간:\n잘 된 부분:\n다음에 고칠 부분:'}},{id:'t3',name:'대외활동 기록',kind:'work',values:{role:'',problem:'어떤 상황이었나:',text:'내가 한 행동:',result:'달라진 점(숫자로):'}}];
-navigator.storage?.persist?.();useCats();render()}
-async function save(){if(!db){toast('저장이 안 되는 화면이에요');return false}try{const t=db.transaction('s','readwrite');t.objectStore('s').put(S,'state');await new Promise((a,b)=>{t.oncomplete=a;t.onerror=t.onabort=()=>b(t.error)});return true}catch(e){toast('저장 실패: 용량을 확인해 주세요');return false}}
+navigator.storage?.persist?.();useCats();render();loadGsi();sync()}
+// ── 구글 드라이브 동기화 (내 드라이브의 앱 전용 숨김 폴더에만 저장) ──
+const CID='506483969240-agb7fs7gkrdi28i8aajam9lfv6judmav.apps.googleusercontent.com',SCOPE='https://www.googleapis.com/auth/drive.appdata';
+const SYNC=/\.github\.io$|^127\.0\.0\.1$/.test(location.hostname);
+let gtc=null,syncing=false,syncT=0,syncMsg='';
+const ls=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);v===null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){return null}};
+const token=()=>+ls('gexp')>Date.now()+6e4?ls('gtok'):null;
+const plain=v=>v&&typeof v==='object'&&!Array.isArray(v);
+const canon=v=>v===undefined?'u':JSON.stringify(v,(k,x)=>plain(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+function merge3(b,l,r,key,first){const eq=(x,y)=>canon(x)===canon(y);
+if(eq(l,r))return l;if(eq(l,b))return r;if(eq(r,b))return l;if(l===undefined)return r;if(r===undefined)return l;
+if(Array.isArray(l)&&Array.isArray(r)){const B=Array.isArray(b)?b:[];
+if([...l,...r].every(x=>x&&x.id)){const map=a=>new Map(a.map(x=>[x.id,x])),mb=map(B),ml=map(l),mr=map(r);return [...new Set([...ml.keys(),...mr.keys()])].map(id=>merge3(mb.get(id),ml.get(id),mr.get(id),key,first)).filter(x=>x!==undefined)}
+if(['rdone','mine','skip'].includes(key))return [...new Set([...l,...r])].filter(x=>(l.includes(x)&&r.includes(x))||!B.includes(x))}
+if(plain(l)&&plain(r)){const o={};for(const k of new Set([...Object.keys(l),...Object.keys(r)])){const v=merge3(b?.[k],l[k],r[k],key==='rdone'?key:k,first);if(v!==undefined)o[k]=v}return o}
+return first?r:l}
+const kv=async(k,v)=>{const s=db.transaction('s',v===undefined?'readonly':'readwrite').objectStore('s');return req(v===undefined?s.get(k):s.put(v,k))};
+async function drive(url,opt={}){const r=await fetch(url,{...opt,headers:{Authorization:'Bearer '+token(),...opt.headers}});if(r.status===401){ls('gtok',null);throw new Error('login')}if(!r.ok)throw new Error('drive '+r.status);return r}
+const API='https://www.googleapis.com/drive/v3/files',UP='https://www.googleapis.com/upload/drive/v3/files';
+const findFile=async()=>(await(await drive(API+"?spaces=appDataFolder&q=name%3D'haru.json'&orderBy=createdTime&fields=files(id,version)")).json()).files[0];
+function badge(){let el=$('#sync');if(!SYNC||!ls('gon'))return el?.remove();if(!el){el=document.createElement('button');el.id='sync';el.className='pill';el.style.cssText='position:fixed;right:12px;top:calc(8px + env(safe-area-inset-top));z-index:5;font-size:11px;padding:5px 10px';el.onclick=()=>token()?sync():login();document.body.append(el)}
+el.textContent=syncing?'동기화 중…':!token()?'⟳ 눌러서 동기화':syncMsg||'⟳ 동기화'}
+async function sync(){if(!SYNC||!db||!token()||syncing)return badge();if($('#sheet.open'))return later();
+syncing=true;badge();try{
+const f=await findFile();let remote;if(f)remote=await(await drive(API+'/'+f.id+'?alt=media')).json();
+if(remote&&!Array.isArray(remote.items))throw new Error('bad file');
+if($('#sheet.open')){later();return}
+const saved=await kv('base'),base=saved&&f&&saved.id===f.id?saved.data:undefined;
+const before=canon(S),local=JSON.parse(JSON.stringify(S)),merged=remote?merge3(base,local,remote,'',!base):local;
+if(canon(merged)!==before){await kv('before',local);S=merged;useCats();await put();render()}
+const body=JSON.stringify(merged);let id=f?.id;
+if(!remote||canon(merged)!==canon(remote)){
+const now=await findFile();if(now?.version!==f?.version){later();return}
+const u=await drive(id?UP+'/'+id+'?uploadType=resumable':UP+'?uploadType=resumable',{method:id?'PATCH':'POST',headers:{'Content-Type':'application/json; charset=UTF-8'},body:JSON.stringify(id?{}:{name:'haru.json',parents:['appDataFolder']})});
+id=(await(await drive(u.headers.get('Location'),{method:'PUT',body})).json()).id}
+await kv('base',{id,data:JSON.parse(body)});syncMsg='✓ 동기화됨'}
+catch(e){console.warn(e);syncMsg='동기화 실패 · 다시'}
+finally{syncing=false;badge()}}
+function later(){clearTimeout(syncT);syncT=setTimeout(sync,3000)}
+function login(){if(!gtc){loadGsi();return toast('구글 연결을 준비 중이에요. 잠시 뒤 다시 눌러주세요')}gtc.requestAccessToken({prompt:''})}
+function loadGsi(){if(!SYNC||$('#gsi'))return;const s=document.createElement('script');s.id='gsi';s.src='https://accounts.google.com/gsi/client';s.onerror=()=>s.remove();
+s.onload=()=>{gtc=google.accounts.oauth2.initTokenClient({client_id:CID,scope:SCOPE,callback:t=>{if(!t.access_token||!google.accounts.oauth2.hasGrantedAllScopes(t,SCOPE))return toast('드라이브 권한을 허용해야 동기화돼요');ls('gtok',t.access_token);ls('gexp',Date.now()+t.expires_in*1e3);ls('gon','1');syncMsg='';render();sync()}})};document.head.append(s)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});
+async function save(){const ok=await put();if(ok&&token())later();return ok}
+async function put(){if(!db){toast('저장이 안 되는 화면이에요');return false}try{const t=db.transaction('s','readwrite');t.objectStore('s').put(S,'state');await new Promise((a,b)=>{t.oncomplete=a;t.onerror=t.onabort=()=>b(t.error)});return true}catch(e){toast('저장 실패: 용량을 확인해 주세요');return false}}
 function occurs(i,d){if(i.kind!=='event'||!i.repeat||i.repeat==='반복 안 함')return i.date===d;if(d<i.date||(i.rend&&d>i.rend)||i.skip?.includes(d))return false;const w=new Date(d+'T00:00').getDay();
 return i.repeat==='매일'||(i.repeat==='평일(월~금)'&&w>0&&w<6)||(i.repeat==='매주'&&w===new Date(i.date+'T00:00').getDay())||(i.repeat==='매월'&&d.slice(8)===i.date.slice(8))}
 const on=(d)=>S.items.filter(i=>occurs(i,d)).sort((a,b)=>(a.time||'').localeCompare(b.time||''));
@@ -308,7 +351,7 @@ else if(tab==='book')A.innerHTML=shelfView();
 else if(tab==='cal'){const[y,m]=ym.split('-').map(Number),first=(new Date(y,m-1,1).getDay()+6)%7,n=new Date(y,m,0).getDate();let c='MON TUE WED THU FRI SAT SUN'.split(' ').map(d=>`<div class="dow">${d}</div>`).join('')+'<div></div>'.repeat(first);
 for(let d=1;d<=n;d++)c+=dayCell(ym+'-'+pad(d),d,(first+d-1)%7===6);
 A.innerHTML=`<header><h1>${MON[m-1][0]+MON[m-1].slice(1).toLowerCase()}’ ${y}</h1><span><button class="pill" style="border:0" data-mon="-1" aria-label="이전 달">‹</button><button class="pill" style="border:0" data-mon="1" aria-label="다음 달">›</button></span></header><div class="seg"><button data-mode="day" class="${mode==='day'?'on':''}">하루</button><button data-mode="book" class="${mode==='book'?'on':''}">독서</button>${mode==='book'?`<span style="margin-left:auto;display:flex;gap:12px"><button data-tog="t" class="${tapes?'on':''}">테이프</button><button data-tog="c" class="${covers?'on':''}">표지</button></span>`:''}</div><div class="cal month">${c}</div>`}
-else if(tab==='set'){A.innerHTML=`<header><h1>설정</h1><button data-act="month">달력</button></header><div class="sec"><h2>템플릿</h2>${S.templates.map(t=>`<button class="card" data-et="${esc(t.id)}"><span class="body">${esc(t.name)} <span class="meta">${KIND[t.kind]||''}</span></span>›</button>`).join('')}<div class="row"><button class="pill" data-et="new">+ 새 템플릿</button></div><h2>백업</h2><p class="meta">기록은 이 휴대폰의 브라우저에만 저장돼요. 가끔 백업 파일을 받아두세요.</p><div class="row"><button class="pill" data-act="export">백업 파일 저장</button><label class="pill" style="margin:0;color:inherit">백업 불러오기<input type="file" id="imp" accept=".json,application/json" hidden></label></div></div>`}
+else if(tab==='set'){A.innerHTML=`<header><h1>설정</h1><button data-act="month">달력</button></header><div class="sec"><h2>템플릿</h2>${S.templates.map(t=>`<button class="card" data-et="${esc(t.id)}"><span class="body">${esc(t.name)} <span class="meta">${KIND[t.kind]||''}</span></span>›</button>`).join('')}<div class="row"><button class="pill" data-et="new">+ 새 템플릿</button></div>${SYNC?`<h2>구글 드라이브 동기화</h2><p class="meta">기록은 내 구글 드라이브의 앱 전용 공간에 저장돼요. 연결이 1시간 지나면 오른쪽 위 버튼을 한 번 눌러주세요.</p><div class="row"><button class="pill" id="gon">${ls('gon')?'지금 동기화':'구글 계정 연결'}</button></div>`:''}<h2>백업</h2><p class="meta">가끔 백업 파일을 받아두세요.</p><div class="row"><button class="pill" data-act="export">백업 파일 저장</button><label class="pill" style="margin:0;color:inherit">백업 불러오기<input type="file" id="imp" accept=".json,application/json" hidden></label></div></div>`}
 else{const list=S.items.filter(i=>tab==='all'||i.kind===tab).sort((a,b)=>b.date.localeCompare(a.date));A.innerHTML=`<header><h1>${tab==='all'?'검색':'모아보기'}</h1><button data-act="month">달력</button></header>${tab==='all'?'':`<div class="seg">${[['diary','일기 · 메모'],['work','포트폴리오']].map(([k,n])=>`<button data-act="${k}" class="${tab===k?'on':''}">${n}</button>`).join('')}</div>`}<div class="sec">${tab==='all'?'':`<div class="row"><button class="pill" data-add="${tab}">+ 새 기록</button>${tab==='work'?'<button class="pill" data-act="pf">글로 저장</button>':''}</div>`}<input id="q" placeholder="검색" value="${esc(q)}" aria-label="검색"><div id="list"></div></div>`;
 const draw=()=>$('#list').innerHTML=list.filter(i=>!q||Object.entries(i).some(([k,v])=>k!=='photos'&&String(v).toLowerCase().includes(q.toLowerCase()))).map(i=>card(i,true)).join('')||'<div class="empty">기록이 없습니다</div>';draw();$('#q').oninput=e=>{q=e.target.value;draw()}}}
 const flip=()=>{const a=$('#app');a.classList.remove('flip');void a.offsetWidth;a.classList.add('flip')};
@@ -388,6 +431,7 @@ document.addEventListener('change',async e=>{const t=e.target;if(t.dataset.rt){a
 if(t.id==='imp'){try{const v=JSON.parse(await t.files[0].text());if(!Array.isArray(v.items)||!Array.isArray(v.templates))throw 0;
 const merge=(a,b)=>[...new Map([...a,...b].map(x=>[x.id,x])).values()];
 S={labels:{...v.labels,...S.labels},icons:{...v.icons,...S.icons},cats:okCats(v.cats)&&v.cats.length>(S.cats?.length||0)?v.cats:S.cats,run:S.run,routines:[...new Map([...(S.routines||[]),...(v.routines||[]).filter(r=>Array.isArray(r.days))].map(r=>[r.id,r])).values()],rdone:{...S.rdone,...v.rdone},track:{...S.track,...v.track},items:merge(S.items,v.items.filter(i=>KIND[i.kind]&&/^\d{4}-\d\d-\d\d$/.test(i.date))),templates:merge(S.templates,v.templates.filter(x=>KIND[x.kind])),days:{...S.days,...v.days},mine:[...new Set([...S.mine,...(v.mine||[]).filter(okImg)])]};useCats();await save();render();toast('불러왔어요')}catch(x){toast('백업 파일이 아니에요')}}});
+document.addEventListener('click',e=>{if(e.target.id==='gon')token()?sync():login()});
 $('#sheet').addEventListener('click',e=>{if(e.target.id==='sheet'&&!$('#panel input:not([type=checkbox]),#panel textarea'))close()});
 let sx=null,sy=0;
 $('#app').addEventListener('touchstart',e=>{sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
